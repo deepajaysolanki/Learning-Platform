@@ -743,7 +743,7 @@ router.delete('/notebook/:id', requireAuth, async (req, res) => {
 
     const deletedNotebook = await Notebook.findOneAndDelete({
       _id: notebookId,
-      userId: req.user.id
+      author: req.user.id
     });
 
     if (!deletedNotebook) {
