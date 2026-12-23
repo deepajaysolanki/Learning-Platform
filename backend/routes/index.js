@@ -27,7 +27,7 @@ const GROQ_MODELS = [
   'openai/gpt-oss-20b'
 ];
 
-async function callGroqChat(messages, { maxTokens = 800, temperature = 0.5 } = {}) {
+async function callGroqChat(messages, { maxTokens = 800, temperature = 0.5, jsonMode = false } = {}) {
   const groqKey = process.env.GROQ_API_KEY || process.env.GROQ_KEY;
   if (!groqKey) {
     throw new Error('Missing GROQ_API_KEY in environment variables');
@@ -35,18 +35,21 @@ async function callGroqChat(messages, { maxTokens = 800, temperature = 0.5 } = {
 
   let lastError;
   for (const model of GROQ_MODELS) {
+    const body = {
+      model,
+      messages,
+      max_tokens: maxTokens,
+      temperature,
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {})
+    };
+
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${groqKey}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature
-      })
+      body: JSON.stringify(body)
     });
 
     if (response.ok) {
@@ -627,41 +630,41 @@ router.post('/notebook/:id/quiz', async (req, res) => {
       ? rawText.substring(0, 6000)
       : JSON.stringify(rawText || "No readable text found in the notebook.");
 
-    const prompt = `
+    const quizPrompt = `
       You are a strict educational assessor. Generate a 10-question multiple-choice quiz based EXCLUSIVELY on the provided document text.
       DO NOT use any outside knowledge. If a fact is not in the text, do not ask about it.
 
-      CRITICAL INSTRUCTIONS:
-- Return ONLY a valid JSON array.
-- Do not include markdown blocks like \`\`\`json.
-- Do not include any conversational text like "Here is your quiz".
-- Use this EXACT structure:
-      [
-        {
-          "question": "What is...?",
-          "options": ["A", "B", "C", "D"],
-          "answerOption": "B",
-          "answer":"This is a..."
-        }
-      ]
+      Return ONLY a JSON object with this exact shape:
+      {"quiz":[{"question":"...","options":["A","B","C","D"],"answerOption":"B","answer":"..."}]}
+      Escape any double quotes inside strings.
 
       DOCUMENT TEXT:
       ${documentText}
     `;
 
-    let aiText = await generateAIResponse(
+    const aiText = await generateAIResponse(
       [
-        { role: "system", content: "You output only raw, valid JSON arrays. No extra text." },
-        { role: "user", content: prompt }
+        { role: "system", content: "You output only valid JSON objects. Never include markdown fences or extra text." },
+        { role: "user", content: quizPrompt }
       ],
-      { maxTokens: 1600, temperature: 0.1 }
+      { maxTokens: 2048, temperature: 0.1, jsonMode: true }
     );
 
-    aiText = aiText.trim().replace(/```json/gi, "").replace(/```/gi, "").trim();
+    const cleaned = aiText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/```$/i, "")
+      .trim();
 
-    const match = aiText.match(/\[[\s\S]*\]/);
-    const cleanText = match ? match[0] : aiText;
-    const quizData = JSON.parse(cleanText);
+    let quizData;
+    try {
+      const parsed = JSON.parse(cleaned);
+      quizData = Array.isArray(parsed) ? parsed : parsed?.quiz;
+    } catch {
+      const match = cleaned.match(/\[[\s\S]*\]/);
+      const repaired = (match ? match[0] : cleaned).replace(/,\s*([\]}])/g, "$1");
+      quizData = JSON.parse(repaired);
+    }
 
     res.json({ quiz: Array.isArray(quizData) ? quizData : [] });
 
