@@ -15,21 +15,94 @@ const officeParser = require('officeparser');
 const Message = require('../models/message');
 const mongoose = require('mongoose');
 
-// cloudinary setup 
+// cloudinary setup
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
+const GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant'
+];
+
+async function callGroqChat(messages, { maxTokens = 800, temperature = 0.5 } = {}) {
+  const groqKey = process.env.GROQ_API_KEY || process.env.GROQ_KEY;
+  if (!groqKey) {
+    throw new Error('Missing GROQ_API_KEY in environment variables');
+  }
+
+  let lastError;
+  for (const model of GROQ_MODELS) {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${groqKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: maxTokens,
+        temperature
+      })
+    });
+
+    if (response.ok) {
+      const data = await response.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (content) return content;
+      lastError = new Error(`Groq returned empty content for ${model}`);
+      continue;
+    }
+
+    const errText = await response.text();
+    lastError = new Error(`Groq ${model} failed (${response.status}): ${errText}`);
+    console.warn('⚠️', lastError.message);
+  }
+
+  throw lastError;
+}
+
+async function generateAIResponse(messages, options = {}) {
+  if (process.env.GROQ_API_KEY || process.env.GROQ_KEY) {
+    return callGroqChat(messages, options);
+  }
+
+  if (!process.env.HF_TOKEN) {
+    throw new Error('No AI provider key configured (set GROQ_API_KEY)');
+  }
+
+  const hfResponse = await fetch('https://router.huggingface.co/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${process.env.HF_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: 'meta-llama/Llama-3.1-8B-Instruct',
+      messages,
+      max_tokens: options.maxTokens ?? 800,
+      temperature: options.temperature ?? 0.5
+    })
+  });
+
+  if (!hfResponse.ok) {
+    const errorText = await hfResponse.text();
+    throw new Error(`Hugging Face API failed: ${errorText}`);
+  }
+
+  const data = await hfResponse.json();
+  return data.choices[0].message.content;
+}
+
 async function fixOldNotebookLikes() {
   try {
-    
-    // Find notebooks where likes is not an array (e.g. a number or undefined)
     const notebooks = await Notebook.find({});
     for (let nb of notebooks) {
       if (!Array.isArray(nb.likes)) {
-        nb.likes = []; // Reset to clean array
+        nb.likes = [];
         await nb.save();
       }
     }
@@ -39,10 +112,8 @@ async function fixOldNotebookLikes() {
   }
 }
 if (mongoose.connection.readyState === 1) {
-  // If already connected, run it
   fixOldNotebookLikes();
 } else {
-  // Otherwise, wait until the connection event fires successfully!
   mongoose.connection.once('connected', () => {
     fixOldNotebookLikes();
   });
@@ -163,7 +234,6 @@ router.post('/google/complete', async (req, res) => {
   }
 });
 
-
 // helper to upload binary to Cloudinary directly
 const uploadToCloudinary = (fileBuffer) => {
   return new Promise((resolve, reject) => {
@@ -237,45 +307,27 @@ router.post('/createnotebook', requireAuth, upload.array('documents', 10), async
     }
 
     const summaryPrompt = `
-      You are an expert educational assistant. 
-      Read the following excerpt from a document and write a maximum 2-line, highly concise summary of its core topic. 
+      You are an expert educational assistant.
+      Read the following excerpt from a document and write a maximum 2-line, highly concise summary of its core topic.
       Do not use filler words like "This document is about". Just state the summary.
-      
+
       Document Excerpt:
       ${firstDocText.substring(0, 6000)}
     `;
 
-    const hfResponse = await fetch("https://router.huggingface.co/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.HF_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: "meta-llama/Llama-3.1-8B-Instruct",
-        messages: [
-          {
-            role: "system",
-            content: "You are an advanced academic assistant. Your task is to generate highly accurate, clear, and structured study summaries."
-          },
-          {
-            role: "user",
-            content: summaryPrompt
-          }
-        ],
-        max_tokens: 150,
-        temperature: 0.3
-      })
-    });
-
-    if (!hfResponse.ok) {
-      const errorText = await hfResponse.text();
-      console.error("🔴 HF Summary Generation Error:", errorText);
-      throw new Error("Hugging Face summary generation failed");
-    }
-
-    const data = await hfResponse.json();
-    const aiSummary = data.choices[0].message.content;
+    const aiSummary = await generateAIResponse(
+      [
+        {
+          role: "system",
+          content: "You are an advanced academic assistant. Your task is to generate highly accurate, clear, and structured study summaries."
+        },
+        {
+          role: "user",
+          content: summaryPrompt
+        }
+      ],
+      { maxTokens: 150, temperature: 0.3 }
+    );
 
     const newNotebook = await Notebook.create({
       title,
@@ -330,14 +382,13 @@ router.get('/createnotebook', async (req, res) => {
       }
     }
 
-    // 🟢 Fetch notebooks (or remove { isPublic: true } temporarily to test!)
     const notebooks = await Notebook.find({ isPublic: true })
       .sort({ createdAt: -1 })
       .populate('author', 'username _id');
 
     const formattedNotebooks = notebooks.map(nb => {
       const likesArray = Array.isArray(nb.likes) ? nb.likes : [];
-      const isLikedByMe = currentUserId 
+      const isLikedByMe = currentUserId
         ? likesArray.some(userId => userId.toString() === currentUserId.toString())
         : false;
       const isSavedByMe = currentUserId ? userSavedIds.includes(nb._id.toString()) : false;
@@ -368,37 +419,33 @@ router.get('/createnotebook', async (req, res) => {
 router.post('/like/:id', requireAuth, async (req, res) => {
   try {
     const notebookId = req.params.id;
-    const userId = req.user.id; // Extracted from requireAuth middleware
+    const userId = req.user.id;
 
     const notebook = await Notebook.findById(notebookId);
     if (!notebook) {
       return res.status(404).json({ message: 'Notebook not found' });
     }
 
-    // Check if user has already liked this notebook
     const likesArray = Array.isArray(notebook.likes) ? notebook.likes : [];
     const hasLiked = likesArray.some(id => id.toString() === userId.toString());
 
     let updatedNotebook;
     if (hasLiked) {
-      // User already liked it -> UNLIKE (Remove User ID from array)
       updatedNotebook = await Notebook.findByIdAndUpdate(
         notebookId,
         { $pull: { likes: userId } },
-        { new: true }
+        { returnDocument: 'after' }
       );
     } else {
-      // User hasn't liked it -> LIKE (Add User ID safely using $addToSet)
       updatedNotebook = await Notebook.findByIdAndUpdate(
         notebookId,
         { $addToSet: { likes: userId } },
-        { new: true }
+        { returnDocument: 'after' }
       );
     }
 
     const newLikesCount = updatedNotebook.likes ? updatedNotebook.likes.length : 0;
 
-    // Send back both total count and the updated like state for the current user
     res.status(200).json({
       likes: newLikesCount,
       isLiked: !hasLiked
@@ -424,7 +471,7 @@ router.get('/my-notebooks', requireAuth, async (req, res) => {
         summary: nb.aiSummary,
         isPublic: nb.isPublic,
         likes: likesArray.length,
-        isLiked: likesArray.some(uId => uId.toString() === req.user.id.toString()), // 🟢 Sends user's like state
+        isLiked: likesArray.some(uId => uId.toString() === req.user.id.toString()),
         createdAt: nb.createdAt
       };
     });
@@ -459,35 +506,19 @@ router.post('/notebook/:id/chat', async (req, res) => {
       ? notebook.documents.map(d => d.rawText).join('\n')
       : (notebook.summary || notebook.aiSummary || "No context available.");
 
-    const systemPrompt = `You are an expert AI Tutor helping a student study their notebook titled "${notebook.title}". 
+    const systemPrompt = `You are an expert AI Tutor helping a student study their notebook titled "${notebook.title}".
     Use the following study material context to answer their question accurately:
-    
+
     CONTEXT:
     ${context.substring(0, 5000)}`;
 
-    const hfResponse = await fetch("https://router.huggingface.co/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.HF_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: "meta-llama/Llama-3.1-8B-Instruct",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message }
-        ],
-        max_tokens: 800,
-        temperature: 0.5
-      })
-    });
-
-    if (!hfResponse.ok) {
-      throw new Error("Hugging Face API failed");
-    }
-
-    const data = await hfResponse.json();
-    const reply = data.choices[0].message.content;
+    const reply = await generateAIResponse(
+      [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: message }
+      ],
+      { maxTokens: 800, temperature: 0.5 }
+    );
 
     res.json({ reply });
 
@@ -512,58 +543,42 @@ router.post('/generate-script', async (req, res) => {
       return res.status(404).json({ error: "Notebook not found" });
     }
 
-    console.log("🟢 4. Notebook found! Sending prompt to Hugging Face...");
+    console.log("🟢 4. Notebook found! Generating audio script...");
+
+    const sourceText = (notebook.documents?.[0]?.rawText || notebook.aiSummary || "").substring(0, 6000);
 
     const prompt = customPrompt
-      ? `Write a short, engaging audio script that directly answers this specific question: "${customPrompt}". Base your explanation entirely on the following study material. 
-      
-      CRITICAL INSTRUCTIONS FOR TEXT-TO-SPEECH:
-      - Write ONLY the exact words that will be spoken out loud.
-      - DO NOT include speaker labels (like "Host:").
-      - DO NOT include sound effects, music cues, or stage directions in brackets (like [Intro music]).
-      - DO NOT use markdown formatting like asterisks or bold text.
-      - Keep it conversational and continuous.
-      
-      STUDY MATERIAL:\n${notebook.documents[0].rawText}`
+      ? `Write a short, engaging audio script that directly answers this specific question: "${customPrompt}". Base your explanation entirely on the following study material.
 
-      : `Turn this study material into a friendly, 60-second conversational podcast script that explains the core concepts simply. 
-      
-      CRITICAL INSTRUCTIONS FOR TEXT-TO-SPEECH:
-      - Write ONLY the exact words that will be spoken out loud.
-      - DO NOT include speaker labels (like "Host:").
-      - DO NOT include sound effects, music cues, or stage directions in brackets (like [Intro music]).
-      - DO NOT use markdown formatting like asterisks or bold text.
-      - Keep it conversational and continuous.
-      
-      STUDY MATERIAL:\n${notebook.documents[0].rawText}`;
+CRITICAL INSTRUCTIONS FOR TEXT-TO-SPEECH:
+- Write ONLY the exact words that will be spoken out loud.
+- DO NOT include speaker labels (like "Host:").
+- DO NOT include sound effects, music cues, or stage directions in brackets (like [Intro music]).
+- DO NOT use markdown formatting like asterisks or bold text.
+- Keep it conversational and continuous.
 
-    const hfResponse = await fetch("https://router.huggingface.co/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.HF_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: "meta-llama/Llama-3.1-8B-Instruct",
-        messages: [
-          { role: "system", content: "You are a friendly podcast host summarizing study materials." },
-          { role: "user", content: prompt }
-        ],
-        max_tokens: 400,
-        temperature: 0.7
-      })
-    });
+STUDY MATERIAL:\n${sourceText}`
 
-    if (!hfResponse.ok) {
-      const errorText = await hfResponse.text();
-      console.error("🔴 HF API Error:", errorText);
-      throw new Error("Hugging Face API failed");
-    }
+      : `Turn this study material into a friendly, 60-second conversational podcast script that explains the core concepts simply.
 
-    const data = await hfResponse.json();
-    const script = data.choices[0].message.content;
+CRITICAL INSTRUCTIONS FOR TEXT-TO-SPEECH:
+- Write ONLY the exact words that will be spoken out loud.
+- DO NOT include speaker labels (like "Host:").
+- DO NOT include sound effects, music cues, or stage directions in brackets (like [Intro music]).
+- DO NOT use markdown formatting like asterisks or bold text.
+- Keep it conversational and continuous.
 
-    console.log("🟢 5. Hugging Face generated the script successfully!");
+STUDY MATERIAL:\n${sourceText}`;
+
+    const script = await generateAIResponse(
+      [
+        { role: "system", content: "You are a friendly podcast host summarizing study materials." },
+        { role: "user", content: prompt }
+      ],
+      { maxTokens: 400, temperature: 0.7 }
+    );
+
+    console.log("🟢 5. Audio script generated successfully!");
     res.status(200).json({ script });
 
   } catch (error) {
@@ -617,10 +632,10 @@ router.post('/notebook/:id/quiz', async (req, res) => {
       DO NOT use any outside knowledge. If a fact is not in the text, do not ask about it.
 
       CRITICAL INSTRUCTIONS:
-      - Return ONLY a valid JSON array.
-      - Do not include markdown blocks like \`\`\`json.
-      - Do not include any conversational text like "Here is your quiz".
-      - Use this EXACT structure:
+- Return ONLY a valid JSON array.
+- Do not include markdown blocks like \`\`\`json.
+- Do not include any conversational text like "Here is your quiz".
+- Use this EXACT structure:
       [
         {
           "question": "What is...?",
@@ -634,29 +649,15 @@ router.post('/notebook/:id/quiz', async (req, res) => {
       ${documentText}
     `;
 
-    const hfResponse = await fetch("https://router.huggingface.co/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.HF_TOKEN}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: "meta-llama/Llama-3.1-8B-Instruct",
-        messages: [
-          { role: "system", content: "You output only raw, valid JSON arrays. No extra text." },
-          { role: "user", content: prompt }
-        ],
-        max_tokens: 800,
-        temperature: 0.1
-      })
-    });
+    let aiText = await generateAIResponse(
+      [
+        { role: "system", content: "You output only raw, valid JSON arrays. No extra text." },
+        { role: "user", content: prompt }
+      ],
+      { maxTokens: 1600, temperature: 0.1 }
+    );
 
-    if (!hfResponse.ok) throw new Error("Failed to fetch from Hugging Face");
-
-    const data = await hfResponse.json();
-    let aiText = data?.choices?.[0]?.message?.content?.trim() || "";
-
-    aiText = aiText.replace(/```json/gi, "").replace(/```/gi, "").trim();
+    aiText = aiText.trim().replace(/```json/gi, "").replace(/```/gi, "").trim();
 
     const match = aiText.match(/\[[\s\S]*\]/);
     const cleanText = match ? match[0] : aiText;
@@ -673,7 +674,7 @@ router.post('/notebook/:id/quiz', async (req, res) => {
 router.get('/profile', requireAuth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select('-password');
-    res.status(200).json(user); // Now includes role: "admin" or "user"
+    res.status(200).json(user);
   } catch (err) {
     res.status(500).json({ message: 'Error fetching profile' });
   }
@@ -686,7 +687,7 @@ router.put('/profile', requireAuth, async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       req.user.id,
       { username, fullName, bio },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).select('-password');
 
     res.json(updatedUser);
@@ -779,24 +780,21 @@ router.post('/save-notebook/:id', requireAuth, async (req, res) => {
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    // Safely check if notebook is already saved
     const savedArray = Array.isArray(user.savedNotebooks) ? user.savedNotebooks : [];
     const isSaved = savedArray.some(id => id.toString() === notebookId.toString());
 
     let updatedUser;
     if (isSaved) {
-      // UNSAVE: Remove notebook ID from user's saved array
       updatedUser = await User.findByIdAndUpdate(
         userId,
         { $pull: { savedNotebooks: notebookId } },
-        { new: true }
+        { returnDocument: 'after' }
       );
     } else {
-      // SAVE: Add notebook ID to user's saved array
       updatedUser = await User.findByIdAndUpdate(
         userId,
         { $addToSet: { savedNotebooks: notebookId } },
-        { new: true }
+        { returnDocument: 'after' }
       );
     }
 
@@ -812,10 +810,8 @@ router.post('/save-notebook/:id', requireAuth, async (req, res) => {
 });
 
 // 🟢 ROUTE 2: Fetch Saved Notebooks for Dashboard
-// GET Saved Notebooks for User Dashboard
 router.get('/saved-notebooks', requireAuth, async (req, res) => {
   try {
-    // Populate full notebook data and author username
     const user = await User.findById(req.user.id).populate({
       path: 'savedNotebooks',
       populate: { path: 'author', select: 'username' }
@@ -824,7 +820,7 @@ router.get('/saved-notebooks', requireAuth, async (req, res) => {
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const formattedNotebooks = (user.savedNotebooks || [])
-      .filter(nb => nb !== null) // Filter out any deleted notebooks
+      .filter(nb => nb !== null)
       .map(nb => {
         const likesArray = Array.isArray(nb.likes) ? nb.likes : [];
         return {
@@ -859,7 +855,6 @@ router.post('/contact', async (req, res) => {
     let senderName = "Guest User";
     let senderEmail = "Not Logged In";
 
-    // 🟢 Extract user details automatically if token is provided
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
@@ -875,7 +870,6 @@ router.post('/contact', async (req, res) => {
       }
     }
 
-    // Save message to DB
     await Message.create({
       name: senderName,
       email: senderEmail,
